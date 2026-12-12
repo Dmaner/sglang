@@ -632,6 +632,10 @@ class StaticKVStorage:
         return nullcontext()
 
     def free_state_slots(self, sub_pool: str, slots: torch.Tensor) -> None:
+        if (
+            pending := getattr(self._allocator.state.pool, "_deltalog", None)
+        ) is not None:
+            pending.finish(self._allocator.state_ids(sub_pool).ids(slots), discard=True)
         self._allocator.state_slots.free(slots)
 
     def copy_state(self, sub_pool: str, src: torch.Tensor, dst: torch.Tensor) -> None:
@@ -644,6 +648,13 @@ class StaticKVStorage:
     ) -> None:
         """Give back a finished request's state slots, keeping its tracking
         slot ``keep`` when the tree took that one."""
+        if (
+            pending := getattr(self._allocator.state.pool, "_deltalog", None)
+        ) is not None and req.kv.mamba_pool_idx is not None:
+            pending.finish(
+                self._allocator.state_ids(sub_pool).ids(req.kv.mamba_pool_idx),
+                discard=True,
+            )
         self._allocator.state.release(
             self.requests, req, mamba_ping_pong_track_buffer_to_keep=keep
         )
@@ -684,6 +695,10 @@ class StaticKVStorage:
         """At a request's finish: the tokens its slot's state lags behind the
         request (its replay ring's unflushed depth, 0 without one); the lag
         restarts at zero."""
+        if (
+            pending := getattr(self._allocator.state.pool, "_deltalog", None)
+        ) is not None:
+            pending.finish(self._allocator.state_ids(sub_pool).ids(slot))
         write_pos = self._allocator.state.pool.replayssm_write_pos
         if write_pos is None:
             return 0
@@ -694,6 +709,10 @@ class StaticKVStorage:
 
     def restart_replay(self, sub_pool: str, slots: torch.Tensor) -> None:
         """A loaded state is current: its replay lag restarts at zero."""
+        if (
+            pending := getattr(self._allocator.state.pool, "_deltalog", None)
+        ) is not None:
+            pending.finish(self._allocator.state_ids(sub_pool).ids(slots), discard=True)
         write_pos = self._allocator.state.pool.replayssm_write_pos
         if write_pos is not None:
             write_pos[self._allocator.state_ids(sub_pool).ids(slots)] = 0
