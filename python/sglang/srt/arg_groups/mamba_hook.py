@@ -8,6 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
@@ -77,6 +78,21 @@ def handle_int8_mamba_checkpoint(server_args: Any):
     # checkpoint slots as bf16 active slots (wrong pool / out-of-range).
     # Reject the combination up front rather than silently corrupting state.
     cfg = resolving_view(server_args)
+    if envs.SGLANG_ENABLE_PREFIX_CHAIN.get():
+        if cfg.enable_int8_mamba_checkpoint:
+            raise ValueError("Choose either PrefixChain or INT8 checkpoints")
+        if (
+            cfg.enable_hierarchical_cache
+            or cfg.radix_cache_backend is not None
+            or cfg.enable_lmcache
+            or cfg.enable_unified_memory
+            or not cfg.disable_overlap_schedule
+        ):
+            raise ValueError(
+                "PrefixChain requires --disable-overlap-schedule and the built-in "
+                "device-only radix cache with a static Mamba pool"
+            )
+        return
     if not cfg.enable_int8_mamba_checkpoint:
         return
     if cfg.enable_hierarchical_cache:

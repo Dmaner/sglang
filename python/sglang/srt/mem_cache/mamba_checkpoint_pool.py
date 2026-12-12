@@ -12,8 +12,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-MambaCheckpointPool — the radix prefix cache's int8-compressed store for cached
-linear-attention (KDA / GDN / Mamba2 gated-delta-rule) recurrent states.
+MambaCheckpointPool stores compressed, radix-owned recurrent states.
+With SGLANG_ENABLE_PREFIX_CHAIN the temporal codec is a bounded chain of
+low-rank factors. The INT8 description below applies to the original codec.
 
 It decouples the *cached* states (radix-owned, idle, compressed) from the *active*
 ``MambaPool`` (running requests, full precision, kernel-facing). The radix stores
@@ -52,7 +53,9 @@ from typing import List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+from sglang.srt.mem_cache.prefix_chain import PrefixChainStore
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
@@ -197,21 +200,28 @@ class MambaCheckpointPool:
         conv_dtype: torch.dtype,
         device: str,
         temporal_dtype: Optional[torch.dtype] = None,
+        prefix_chain: bool = False,
     ):
         self.num_slots = num_slots
         self.device = device
-        self.temporal = Int8CheckpointStore(
-            num_layers=num_layers,
-            num_slots=num_slots + 1,  # slot 0 reserved (matches MambaSlotAllocator)
-            num_heads=num_heads,
-            head_v_dim=head_v_dim,
-            head_k_dim=head_k_dim,
-            device=device,
-            # store the scale in the temporal state's own dtype so quantize and
-            # dequantize use the identical scale (not hard-coded to bf16)
-            scale_dtype=(
-                temporal_dtype if temporal_dtype is not None else torch.bfloat16
-            ),
+        self.temporal = (
+            PrefixChainStore(
+                num_slots, head_v_dim, head_k_dim, temporal_dtype or torch.bfloat16
+            )
+            if prefix_chain
+            else Int8CheckpointStore(
+                num_layers=num_layers,
+                num_slots=num_slots + 1,  # slot 0 reserved (matches MambaSlotAllocator)
+                num_heads=num_heads,
+                head_v_dim=head_v_dim,
+                head_k_dim=head_k_dim,
+                device=device,
+                # store the scale in the temporal state's own dtype so quantize and
+                # dequantize use the identical scale (not hard-coded to bf16)
+                scale_dtype=(
+                    temporal_dtype if temporal_dtype is not None else torch.bfloat16
+                ),
+            )
         )
         # conv windows stay at their native dtype (small); one buffer per conv
         # tensor in the State
@@ -231,6 +241,8 @@ class MambaCheckpointPool:
         return self.allocator.alloc(n)
 
     def free(self, slots: torch.Tensor):
+        if isinstance(self.temporal, PrefixChainStore):
+            self.temporal.discard(slots)
         self.allocator.free(slots)
 
     def available_size(self) -> int:
@@ -239,20 +251,29 @@ class MambaCheckpointPool:
     def clear(self) -> None:
         """Release every checkpoint slot (radix flush/reset). The int8 qdata is
         left as-is; slots are reused/overwritten on the next store."""
+        if isinstance(self.temporal, PrefixChainStore):
+            self.temporal.frames.clear()
         self.allocator.clear()
 
     # ---- state transfer between the active MambaPool and this store ----
 
-    def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
-        """Quantize temporal + copy conv from the active pool into checkpoint slots
+    def store_from_active(
+        self, active_mamba_pool, active_slots, ckpt_slots, *, parents=None, decays=None
+    ) -> None:
+        """Encode temporal + copy conv from the active pool into checkpoint slots
         (the radix donate / cache-store)."""
         cache = active_mamba_pool.mamba_cache
-        self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
+        if isinstance(self.temporal, PrefixChainStore):
+            self.temporal.store_from_pool(
+                cache.temporal, active_slots, ckpt_slots, parents=parents, decays=decays
+            )
+        else:
+            self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
             c[:, ckpt_slots] = cache.conv[i][:, active_slots]
 
     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
-        """Dequantize temporal + copy conv from checkpoint slots into the active pool
+        """Decode temporal + copy conv from checkpoint slots into the active pool
         (the cache-hit copy-on-write)."""
         cache = active_mamba_pool.mamba_cache
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
@@ -270,16 +291,21 @@ class MambaCheckpointPool:
         conv_shapes: List[tuple],
         conv_dtype: torch.dtype,
         temporal_dtype: torch.dtype,
+        prefix_chain: bool = False,
     ) -> dict:
         """Estimate the pool's HBM footprint (bytes) WITHOUT allocating, so a
         caller can check it against free memory before construction. Mirrors the
-        real layout: int8 qdata + per-(head,k) scale + bf16 conv windows, including
-        the reserved slot 0."""
+        INT8 layout, including reserved slot 0. For PrefixChain this is a
+        conservative bound for resident tensors, excluding SVD workspace."""
         slots = num_slots + 1  # slot 0 reserved (matches MambaSlotAllocator)
         scale_isz = torch.empty((), dtype=temporal_dtype).element_size()
         conv_isz = torch.empty((), dtype=conv_dtype).element_size()
         qdata = num_layers * slots * num_heads * head_v_dim * head_k_dim  # int8 = 1B
         scale = num_layers * slots * num_heads * head_k_dim * scale_isz
+        if prefix_chain:
+            qdata, scale = PrefixChainStore.capacity_bytes(
+                num_layers, num_slots, num_heads, head_v_dim, head_k_dim, temporal_dtype
+            )
         conv = 0
         for shape in conv_shapes:
             n = 1
@@ -305,10 +331,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
     mamba_layer_ids: List[int],
     device: str,
 ) -> Optional[MambaCheckpointPool]:
-    """Build the optional int8 ``MambaCheckpointPool`` when
-    ``--enable-int8-mamba-checkpoint`` is set (and a global server-args context
-    exists), else return ``None``. The radix caches states here (int8) instead of
-    in the active bf16 pool -> ~2x cached-prefix capacity at fixed memory.
+    """Build a separate checkpoint pool for INT8 or experimental PrefixChain.
 
     Estimates the pool's HBM footprint and checks it against free memory BEFORE
     allocating, so an oversized ``--int8-mamba-ckpt-size`` fails with an actionable
@@ -322,9 +345,11 @@ def maybe_init_int8_mamba_checkpoint_pool(
         # without a global server-args context. The int8 checkpoint pool is opt-in
         # via a CLI flag, so an unset context unambiguously means it is off.
         mamba = None
-    if mamba is None or not mamba.enable_int8_mamba_checkpoint:
+    prefix_chain = envs.SGLANG_ENABLE_PREFIX_CHAIN.get()
+    if mamba is None or not (mamba.enable_int8_mamba_checkpoint or prefix_chain):
         return None
 
+    codec = "PrefixChain (upper bound)" if prefix_chain else "int8"
     GB = 1 << 30
     H, d_v, d_k = cache_params.shape.temporal
     ckpt_size = mamba.int8_mamba_ckpt_size or (2 * mamba_size)
@@ -337,6 +362,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
         conv_shapes=list(cache_params.shape.conv),
         conv_dtype=cache_params.dtype.conv,
         temporal_dtype=cache_params.dtype.temporal,
+        prefix_chain=prefix_chain,
     )
 
     est = MambaCheckpointPool.estimate_mem_usage_bytes(**kwargs)
@@ -347,15 +373,15 @@ def maybe_init_int8_mamba_checkpoint_pool(
         except Exception:
             free_bytes = None
     logger.info(
-        f"int8 mamba checkpoint pool: {ckpt_size} slots, "
-        f"{est['total'] / GB:.2f}GB (qdata {est['qdata'] / GB:.2f} + scale "
+        f"{codec} mamba checkpoint pool: {ckpt_size} slots, "
+        f"{est['total'] / GB:.2f}GB (data {est['qdata'] / GB:.2f} + scale/decay "
         f"{est['scale'] / GB:.2f} + conv {est['conv'] / GB:.2f}); active mamba "
         f"pool {mamba_size} slots"
         + (f"; free HBM {free_bytes / GB:.2f}GB" if free_bytes is not None else "")
     )
     if free_bytes is not None and est["total"] >= free_bytes:
         raise RuntimeError(
-            f"int8 mamba checkpoint pool needs ~{est['total'] / GB:.2f}GB but only "
+            f"{codec} mamba checkpoint pool needs ~{est['total'] / GB:.2f}GB but only "
             f"{free_bytes / GB:.2f}GB HBM is free. Lower --int8-mamba-ckpt-size "
             f"(currently {ckpt_size}) or --mem-fraction-static."
         )
@@ -366,7 +392,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
     # The estimate check above guards against an oversized pool; accounting it in
     # the KV budget is a follow-up.
     logger.warning(
-        f"int8 mamba checkpoint pool ({est['total'] / GB:.2f}GB) is allocated from "
+        f"{codec} mamba checkpoint pool ({est['total'] / GB:.2f}GB) is allocated from "
         f"--mem-fraction-static headroom and is not reflected in "
         f"max_total_num_tokens; ensure headroom covers it."
     )

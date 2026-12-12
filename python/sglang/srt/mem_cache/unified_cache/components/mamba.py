@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -937,10 +938,22 @@ class MambaComponent(TreeComponent):
             assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
         return slot
 
-    def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
+    def _commit_encoded_checkpoint(
+        self, req: Req, active_slots: torch.Tensor
+    ) -> torch.Tensor:
         ckpt_slot = self._alloc_int8_ckpt_slot()
         storage, sub_pool = self._state()
-        storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+        if envs.SGLANG_ENABLE_PREFIX_CHAIN.get():
+            # Resolve after allocation: making room can evict the predecessor.
+            # Never infer ancestry from the active or ping-pong slot number.
+            parent = None
+            if req.last_node is not None:
+                parent = self.tree_core.get_component_device_value(
+                    req.last_node, self.component_type
+                )
+            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot, parents=parent)
+        else:
+            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
         return ckpt_slot
 
     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:
@@ -1092,7 +1105,9 @@ class MambaComponent(TreeComponent):
                 self._stash_host_checkpoint_source(insert_params, active_value)
                 return cache_len
             if self.quantizes_checkpoints:
-                insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
+                insert_params.mamba_value = self._commit_encoded_checkpoint(
+                    req, active_value
+                )
             else:
                 insert_params.mamba_value = active_value
             return cache_len
@@ -1129,11 +1144,13 @@ class MambaComponent(TreeComponent):
                         return 0
                     storage, sub_pool = self._state()
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
-                    mamba_value_donated = self._commit_int8_checkpoint(src_active)
+                    mamba_value_donated = self._commit_encoded_checkpoint(
+                        req, src_active
+                    )
                     storage.free_state_slots(sub_pool, src_active)
                 else:
-                    mamba_value_donated = self._commit_int8_checkpoint(
-                        req.kv.mamba_pool_idx.view(-1)
+                    mamba_value_donated = self._commit_encoded_checkpoint(
+                        req, req.kv.mamba_pool_idx.view(-1)
                     )
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
