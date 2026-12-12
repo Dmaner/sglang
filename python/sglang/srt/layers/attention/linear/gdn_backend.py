@@ -1741,9 +1741,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else:
                 g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None
-            if (
+            frontier_logs = None
+            track_interior = (
                 forward_metadata.has_mamba_track_mask
                 and forward_metadata.track_ssm_h_src.numel() > 0
+            )
+            if (
+                track_interior
+                and envs.SGLANG_ENABLE_FRONTIER_REPLAY.get()
+                and g is not None
+                and beta is not None
+                and self._has_cpu_prefill_track_metadata(forward_batch)
+                and not self._replayssm_enabled()
+                and not torch.compiler.is_compiling()
+                and not (key.is_cuda and torch.cuda.is_current_stream_capturing())
+            ):
+                from sglang.srt.layers.attention.linear.frontier_replay import (
+                    capture_frontiers,
+                    replay_frontiers,
+                )
+
+                frontier_logs = capture_frontiers(
+                    forward_batch,
+                    self.mamba_chunk_size,
+                    ssm_states_contig,
+                    state_cache_indices,
+                    key,
+                    value,
+                    g,
+                    beta,
+                )
+            if (
+                track_interior
+                and frontier_logs is None
                 and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
             ):
                 # Snapshot-capable kernels can supply just the selected FP32
@@ -1779,10 +1809,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
                 track_state=h_track_buf,
-                needs_track_state=(
-                    forward_metadata.has_mamba_track_mask
-                    and forward_metadata.track_ssm_h_src.numel() > 0
-                ),
+                needs_track_state=track_interior and frontier_logs is None,
                 track_chunk_idx=(
                     forward_metadata.track_chunk_idx
                     if h_track_buf is not None
@@ -1804,6 +1831,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     (conv_states_contig, ssm_states_contig),
                     staging,
                 )
+
+            if frontier_logs is not None:
+                h_track_buf = replay_frontiers(frontier_logs, len(cache_indices))
 
             if forward_metadata.has_mamba_track_mask:
                 self._track_mamba_state_extend(
