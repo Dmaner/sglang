@@ -64,6 +64,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_memory,
     mamba_cache_chunk_size,
 )
@@ -1037,6 +1038,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).to(self.device, non_blocking=True)
 
     def _init_target_verify_qkv_routing(self, forward_batch: ForwardBatch) -> None:
+        self._twig_pending = None
         # CUDA-graph metadata leaves mode and draft count at their defaults.
         if not forward_batch.forward_mode.is_target_verify():
             self._use_strided_target_verify_qkv = False
@@ -1715,6 +1717,44 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
+                # The convolution just populated parents. This eager-only path
+                # leaves the live state read-only until the acceptance decision.
+                if (
+                    envs.SGLANG_ENABLE_TWIG.get()
+                    and retrieve_parent_token is not None
+                    and intermediate_state_cache is not None
+                    and is_cuda()
+                    and get_parallel().pp_size == 1
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                    and getattr(forward_batch, "ragged_verify_layout", None) is None
+                    and retrieve_parent_token.shape == (batch_size, draft_token_num)
+                    and batch_size == forward_batch.batch_size
+                    and batch_size > 0
+                    and (cache_indices[:batch_size] >= 0).all()
+                ):
+                    from sglang.srt.layers.attention.linear.twig import verify_packed
+
+                    output, factors = verify_packed(
+                        layer,
+                        query,
+                        key,
+                        value,
+                        a,
+                        b,
+                        retrieve_parent_token,
+                        ssm_states,
+                        cache_indices[:batch_size],
+                        getattr(self, "_round_beta_to_input_dtype", False),
+                    )
+                    if self._twig_pending is None:
+                        self._twig_pending = {}
+                    self._twig_pending[layer.layer_id] = (
+                        factors,
+                        intermediate_state_cache,
+                        intermediate_state_indices[:batch_size],
+                    )
+                    return output
                 core_attn_out = self.kernel_dispatcher.target_verify(
                     A_log=layer.A_log,
                     dt_bias=layer.dt_bias,
