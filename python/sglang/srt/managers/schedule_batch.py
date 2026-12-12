@@ -1310,6 +1310,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 extend_len=track_extend_len,
                 checkpoint_grid=checkpoint_grid,
             )
+            if (
+                boundary is not None
+                and (profile := envs.SGLANG_SPARSE_PREFIX_PROFILE.get())
+                and req.mamba_branching_seqlen is None
+                and getattr(req, "bidir_prefix_len", -1) < 0
+                and not getattr(req, "shares_history", False)
+                and get_exec().mamba.hybrid_cache_checkpoints_level == 3
+            ):
+                from sglang.srt.managers.sparse_prefix import select_boundary
+
+                boundary = select_boundary(
+                    profile, req.extra_key, prefix_len, boundary, checkpoint_grid
+                )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
         track_position = req.kv.mamba_next_track_idx
