@@ -2135,6 +2135,17 @@ class HybridLinearAttnBackend(AttentionBackend):
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
         )
+        if envs.SGLANG_ENABLE_TWIG.get():
+            pending = getattr(self.linear_attn_backend, "_twig_pending", None)
+            if pending:
+                from sglang.srt.layers.attention.linear.twig import (
+                    materialize_endpoints,
+                )
+
+                materialize_endpoints(
+                    pending, last_correct_step_indices, mamba_steps_to_track
+                )
+
         scatter_mamba_states_after_mtp_verify(
             mamba_caches,
             state_indices_tensor,
