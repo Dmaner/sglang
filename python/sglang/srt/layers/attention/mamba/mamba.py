@@ -3,7 +3,6 @@ from typing import Callable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-
 from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
     verify_mamba2_replayssm_spec,
 )
@@ -18,6 +17,7 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.distributed import (
     divide,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
 from sglang.srt.layers.attention.mamba.mixer2_rms_norm_gated import Mixer2RMSNormGated
 from sglang.srt.layers.dp_attention import (
@@ -610,7 +610,22 @@ class MambaMixer2(torch.nn.Module):
                 )
 
             # NOTE: final output is an in-place update of out tensor
-            intermediate_states, varlen_state, track_states = mamba_chunk_scan_combined(
+            scan = mamba_chunk_scan_combined
+            if (
+                envs.SGLANG_ENABLE_SPLIT_SSD.get()
+                and num_prefills == 1
+                and num_prefill_tokens > 0
+                and not has_decode
+                and not metadata.has_mamba_track_mask
+                and not torch.compiler.is_compiling()
+                and not (
+                    hidden_states_p.is_cuda and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                from sglang.srt.layers.attention.mamba.split_ssd import split_ssd
+
+                scan = split_ssd
+            intermediate_states, varlen_state, track_states = scan(
                 hidden_states_p.view(
                     1, num_prefill_tokens, local_num_heads, self.head_dim
                 ),
