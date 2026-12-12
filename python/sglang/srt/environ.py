@@ -568,6 +568,8 @@ class Envs:
     # ===================================================================
     SGLANG_DETECT_SLOW_RANK = EnvBool(False)
     SGLANG_DEBUG_MEMORY_POOL = EnvBool(False)
+    SGLANG_FLASHSTATES_KV_BYTES = EnvInt(0)
+    SGLANG_FLASHSTATES_STATE_BYTES = EnvInt(0)
     SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES = EnvBool(False)
     SGLANG_ENABLE_PREFIX_CHAIN = EnvBool(False)
     SGLANG_ENABLE_TWIG = EnvBool(False)

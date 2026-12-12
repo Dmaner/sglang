@@ -189,6 +189,15 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
+        state = self.cache.components.get(ComponentType.MAMBA)
+        self._flash_state = (
+            state
+            if state is not None and getattr(state, "_flash_enabled", lambda: False)()
+            else None
+        )
+        if self._flash_state is not None:
+            self._evict_device_heap = []
+            return
         self._evict_device_heap = [
             (self.session_ref_eviction_strategy(n), n)
             for n in self.tree_core.evictable_device_leaves
@@ -203,6 +212,11 @@ class FullComponent(TreeComponent):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> Optional[NodeId]:
         ct = self.component_type
+        if self._flash_state is not None:
+            if tracker[ct] >= self._evict_device_request_cnt:
+                return None
+            victim = self._flash_state._flash_victim(full=True, advance=True)
+            return victim.id if victim is not None else None
         lv = self._evict_device_last_node
         if (
             lv is not None

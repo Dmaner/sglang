@@ -80,6 +80,7 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    _flash_state_bytes = _flash_kv_bytes = 0
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -110,6 +111,8 @@ class MambaComponent(TreeComponent):
             if params.eviction_policy.lower() == "state_cost"
             else None
         )
+        self._flash_state_bytes = envs.SGLANG_FLASHSTATES_STATE_BYTES.get()
+        self._flash_kv_bytes = envs.SGLANG_FLASHSTATES_KV_BYTES.get()
         self._cost_watermark = 0.0
         self._cost_heap: list[tuple[float, int, UnifiedTreeNode]] = []
         from sglang.srt.mem_cache.kv_cache_configurator import (
@@ -567,7 +570,8 @@ class MambaComponent(TreeComponent):
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
         if self.state_cost is not None:
-            self._cost_begin_walk()
+            if not self._flash_enabled():
+                self._cost_begin_walk()
             self._evict_device_cursor = None
         elif self.tree_core.enable_session_radix_cache:
             lru = self.tree_core.lru_lists[self.component_type]
@@ -726,8 +730,103 @@ class MambaComponent(TreeComponent):
                 gap = depth
         fallback = 0 if gap is None else depth - gap
         metadata = node.component_data[ct].metadata
-        metadata["cost_gain"] = self.state_cost.restore_cost(fallback, depth)
+        gain = self.state_cost.restore_cost(fallback, depth)
+        if self._flash_enabled():
+            footprint = self._flash_released_bytes(node)
+            # A tombstoned leaf cannot currently resume a request by itself.
+            gain = (
+                gain / footprint
+                if footprint and node.component_data[ct].value is not None
+                else 0.0
+            )
+        metadata["cost_gain"] = gain
         return self._cost_priority(node)
+
+    def _flash_enabled(self) -> bool:
+        return (
+            self.state_cost is not None
+            and self._flash_state_bytes > 0
+            and self._flash_kv_bytes > 0
+            and len(self.cache.components) == 2
+            and ComponentType.FULL in self.cache.components
+            and not self.tree_core.enable_session_radix_cache
+            and self._mamba_pool_host is None
+            and not self.host_only_checkpoint
+            and not self.quantizes_checkpoints
+        )
+
+    def _flash_released_bytes(self, node: UnifiedTreeNode) -> int:
+        """Only account for resident rows released by this particular action."""
+        data = node.component_data[self.component_type]
+        if data.lock_ref:
+            return 0
+        size = self._flash_state_bytes if data.value is not None else 0
+        if node in self.tree_core.evictable_device_leaves:
+            full = self.cache.components[ComponentType.FULL]
+            if (
+                not self.tree_core._is_device_walk_candidate(node)
+                or node.component_data[ComponentType.FULL].lock_ref
+            ):
+                return 0
+            size += full.reclaimable_value_len(node) * self._flash_kv_bytes
+        return size
+
+    def _flash_victim(self, *, full: bool, advance: bool):
+        """Rescan because removing a child can lower its parent's cost per byte."""
+
+        def states():
+            lru = self.tree_core.lru_lists[self.component_type]
+            x = lru.get_lru_no_lock()
+            while x is not None:
+                if self._cost_is_candidate(x):
+                    yield x
+                x = lru.get_prev_no_lock(x)
+
+        candidates = self.tree_core.evictable_device_leaves if full else states()
+        victim = min(
+            (
+                x
+                for x in candidates
+                if self._flash_released_bytes(x) > 0
+                and (
+                    not full
+                    or self.cache.components[ComponentType.FULL].reclaimable_value_len(
+                        x
+                    )
+                    > 0
+                )
+            ),
+            key=lambda x: (self._cost_refresh_gain(x), x.id),
+            default=None,
+        )
+        if advance and victim is not None:
+            self._cost_watermark = max(
+                self._cost_watermark, self._cost_priority(victim)
+            )
+        return victim
+
+    def _flash_decline(self, req: Req, end: int) -> bool:
+        """Admission probe for optional extra-buffer snapshots. Never evict on probe."""
+        if (
+            not self._flash_enabled()
+            or not self.cache.enable_mamba_extra_buffer
+            or not end
+        ):
+            return False
+        if self.cache._pool_available(self.component_type) > 0:
+            return False
+        start = req.kv.cache_protected_len
+        if start >= end:
+            return False
+        victim = self._flash_victim(full=False, advance=False)
+        if victim is None:
+            return True
+        # Estimate the incoming suffix from the request's protected prefix.
+        footprint = self._flash_state_bytes + (end - start) * self._flash_kv_bytes
+        incoming = (
+            self._cost_watermark + self.state_cost.restore_cost(start, end) / footprint
+        )
+        return incoming < self._cost_priority(victim)
 
     def _cost_begin_walk(self) -> None:
         """Seed the walk with the last known gains; a popped entry is rechecked,
@@ -747,6 +846,8 @@ class MambaComponent(TreeComponent):
         return cd.value is not None and cd.lock_ref == 0 and lru.in_list(node)
 
     def _cost_pop(self) -> Optional[UnifiedTreeNode]:
+        if self._flash_enabled():
+            return self._flash_victim(full=False, advance=True)
         heap = self._cost_heap
         while heap:
             priority, node_id, node = heapq.heappop(heap)
@@ -1101,6 +1202,8 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if self._flash_decline(req, cache_len):
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (
@@ -1124,7 +1227,9 @@ class MambaComponent(TreeComponent):
             if req.bidir_prefix_len >= 0 and cache_len > token_ids_len:
                 insert_params.mamba_checkpoint_deferred = True
                 return 0
-            if self._defers_checkpoint(req, token_ids_len, cache_len):
+            if self._flash_decline(req, cache_len) or self._defers_checkpoint(
+                req, token_ids_len, cache_len
+            ):
                 insert_params.mamba_checkpoint_deferred = True
                 return 0
             if self._mamba_host_only_checkpoint():
