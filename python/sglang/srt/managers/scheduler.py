@@ -5489,8 +5489,36 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        pending_checkpoints = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
+        if (
+            envs.SGLANG_ENABLE_RADIXFLOW.get()
+            and not self.disable_radix_cache
+            and self.tree_cache.supports_mamba()
+            and get_exec().mamba.enable_mamba_extra_buffer
+            and get_exec().mamba.hybrid_cache_checkpoints_level == 3
+            and get_schedule().disable_overlap_schedule
+            and not get_parallel().dcp_enabled
+            and get_parallel().pp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not self.enable_priority_preemption
+            and not self.enable_hierarchical_cache
+            and not self.enable_lmcache
+            and not self.enable_unified_cache_external_linker
+        ):
+            from sglang.srt.managers.radixflow import PendingCheckpoints
+            from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
+            from sglang.srt.runtime_context import mamba_checkpoint_grid
+
+            pending_checkpoints = PendingCheckpoints(
+                mamba_checkpoint_grid(self.tree_cache.page_size),
+                prefill_checkpoint_boundary,
+                self._drop_unadmitted_match,
+                self.schedule_planner.mark_admission_skipped
+                if bounded_active
+                else None,
+            )
         candidates = (
             self.schedule_planner.admission_candidates(self.waiting_queue)
             if bounded_active
@@ -5581,6 +5609,10 @@ class Scheduler(
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
+            if pending_checkpoints is not None and pending_checkpoints.defer(
+                req, adder.can_run_list
+            ):
+                continue
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
