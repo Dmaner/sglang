@@ -91,6 +91,13 @@ class TestMorph(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.layer(hidden[:1], batch([4]))
 
+    def test_invalid_route_does_not_partially_reassign_slots(self):
+        self.routes.select(0, [1, 2], [1, 0])
+        for choices in ([0], [0, 2]):
+            with self.assertRaises(ValueError):
+                self.routes.select(0, [1, 2], choices)
+            self.assertEqual(self.routes.select(0, [1, 2]), [1, 0])
+
     def test_namespace(self):
         key = SimpleNamespace(extra_key="a", cache_salt="s", token_ids=[1, 2, 3])
         self.assertIsNone(self.routes.cache_key(key, 1, 0))

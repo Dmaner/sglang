@@ -64,8 +64,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
-    get_parallel,
     get_memory,
+    get_parallel,
+    get_schedule,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -1725,6 +1726,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     and intermediate_state_cache is not None
                     and is_cuda()
                     and get_parallel().pp_size == 1
+                    and get_schedule().disable_overlap_schedule
                     and not torch.compiler.is_compiling()
                     and not torch.cuda.is_current_stream_capturing()
                     and getattr(forward_batch, "ragged_verify_layout", None) is None

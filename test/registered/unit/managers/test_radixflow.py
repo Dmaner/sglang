@@ -1,5 +1,5 @@
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.managers.radixflow import PendingCheckpoints
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,7 +49,9 @@ class TestPendingCheckpoints(unittest.TestCase):
         self.assertEqual(admitted, [self.p, unrelated])
         self.assertEqual(self.dropped, [consumer])
         self.assertEqual(self.skipped, [consumer])
-        self.setUp()
+        self.pending = PendingCheckpoints(
+            4, self.pending.boundary_fn, self.dropped.append, self.skipped.append
+        )
         self.assertFalse(self.pending.defer(consumer, []))
         consumer.prefix_len = 4
         self.assertFalse(self.pending.defer(consumer, [self.p]))

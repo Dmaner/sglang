@@ -47,13 +47,15 @@ class MorphRoutes:
         return derived
 
     def select(self, block, slots, decisions=None):
-        if len(set(slots)) != len(slots) or any(i < 0 for i in slots):
+        if block < 0 or len(set(slots)) != len(slots) or any(i < 0 for i in slots):
             raise ValueError("Expected distinct live request slots")
         if decisions is None:
             paths = [self.prefix(slot, block) for slot in slots]
             if any(path is None for path in paths):
                 raise ValueError("Decode before route selection")
             return [path[-1] for path in paths]
+        if len(decisions) != len(slots) or any(d not in (0, 1) for d in decisions):
+            raise ValueError("Expected one binary decision per request")
         if block and any(len(self._routes.get(i, ())) != block for i in slots):
             raise ValueError("Incomplete or out-of-order prefill routing")
         # A complete prefill at block zero replaces any retired use of the slot.
@@ -112,13 +114,16 @@ class MorphMixer(nn.Module):
         lengths = batch.extend_seq_lens_cpu if prefill else [1] * len(slots)
         if (
             not lengths
+            or len(slots) != batch.batch_size
             or len(lengths) != len(slots)
             or min(lengths) < 1
             or sum(lengths) > len(hidden)
         ):
             raise ValueError("Invalid request lengths")
         if prefill and (
-            batch.extend_prefix_lens_cpu is None or any(batch.extend_prefix_lens_cpu)
+            batch.extend_prefix_lens_cpu is None
+            or len(batch.extend_prefix_lens_cpu) != len(slots)
+            or any(batch.extend_prefix_lens_cpu)
         ):
             raise ValueError("Disable radix reuse and chunked prefill before routing")
         sizes = torch.tensor(lengths, device=hidden.device)

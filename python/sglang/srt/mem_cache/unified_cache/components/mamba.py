@@ -935,25 +935,32 @@ class MambaComponent(TreeComponent):
             # allocation demand reads: free one cached state outright.
             self.cache.evict(EvictParams(mamba_num=1))
             slot = storage.take_checkpoint_slot(sub_pool)
-            assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
+            assert slot is not None, "Cannot allocate a Mamba checkpoint slot"
         return slot
 
     def _commit_encoded_checkpoint(
         self, req: Req, active_slots: torch.Tensor
     ) -> torch.Tensor:
-        ckpt_slot = self._alloc_int8_ckpt_slot()
         storage, sub_pool = self._state()
-        if envs.SGLANG_ENABLE_PREFIX_CHAIN.get():
-            # Resolve after allocation: making room can evict the predecessor.
-            # Never infer ancestry from the active or ping-pong slot number.
-            parent = None
-            if req.last_node is not None:
-                parent = self.tree_core.get_component_device_value(
-                    req.last_node, self.component_type
-                )
-            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot, parents=parent)
-        else:
+        if not envs.SGLANG_ENABLE_PREFIX_CHAIN.get():
+            ckpt_slot = self._alloc_int8_ckpt_slot()
             storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+            return ckpt_slot
+
+        # Allocation can evict the predecessor. Read its handle while the
+        # node still exists. If evicted, the codec sees no frame for that
+        # slot and starts a new anchor before publishing the replacement.
+        parent = None
+        if req.last_node is not None:
+            parent = self.tree_core.get_component_device_value(
+                req.last_node, self.component_type
+            )
+        ckpt_slot = self._alloc_int8_ckpt_slot()
+        try:
+            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot, parents=parent)
+        except Exception:
+            storage.free_checkpoints(sub_pool, ckpt_slot)
+            raise
         return ckpt_slot
 
     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:

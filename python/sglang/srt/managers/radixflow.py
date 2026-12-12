@@ -32,6 +32,7 @@ class PendingCheckpoints:
         for producer in admitted[self._seen :]:
             if (
                 not _plain_request(producer)
+                or producer.extend_end is None
                 or producer.mamba_branching_seqlen is not None
             ):
                 continue
