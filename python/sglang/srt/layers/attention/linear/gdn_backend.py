@@ -1039,6 +1039,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).to(self.device, non_blocking=True)
 
     def _init_target_verify_qkv_routing(self, forward_batch: ForwardBatch) -> None:
+        self._treewy_pending = {}
         self._twig_pending = None
         # CUDA-graph metadata leaves mode and draft count at their defaults.
         if not forward_batch.forward_mode.is_target_verify():
@@ -1665,6 +1666,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
+            if getattr(self.req_to_token_pool, "treewy_enabled", False):
+                from sglang.srt.layers.attention.linear.treewy import verify
+
+                if getattr(forward_batch, "ragged_verify_layout", None) is not None:
+                    raise ValueError("TreeWY requires fixed-width verification")
+                output, factors = verify(
+                    layer,
+                    query,
+                    key,
+                    value,
+                    a,
+                    b,
+                    retrieve_parent_token,
+                    ssm_states,
+                    cache_indices[:batch_size],
+                    self.topk,
+                    getattr(self, "_round_beta_to_input_dtype", False),
+                )
+                self._treewy_pending[layer.layer_id] = factors
+                return output
             if use_replayssm_fold:
                 core_attn_out = self._replayssm_fold_target_verify(
                     layer=layer,

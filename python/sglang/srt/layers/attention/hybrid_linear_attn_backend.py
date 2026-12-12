@@ -2127,9 +2127,28 @@ class HybridLinearAttnBackend(AttentionBackend):
                 last_correct_step_indices,
             )
 
+        treewy = getattr(
+            getattr(self.linear_attn_backend, "req_to_token_pool", None),
+            "treewy_enabled",
+            False,
+        )
+        if treewy:
+            from sglang.srt.layers.attention.linear.treewy import commit
+
+            pending = self.linear_attn_backend._treewy_pending
+            if len(pending) != mamba_caches.temporal.size(0):
+                raise RuntimeError("incomplete TreeWY verification")
+            commit(
+                pending,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
         assert (
             mamba_caches.temporal.numel() == 0
             or mamba_caches.intermediate_ssm is not None
+            or treewy
             or u_tuple_cache is not None
         ), (
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
@@ -2153,7 +2172,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
-            skip_ssm=u_tuple_cache is not None,
+            skip_ssm=treewy or u_tuple_cache is not None,
         )
 
         self._update_ple_state_after_mtp_verify(

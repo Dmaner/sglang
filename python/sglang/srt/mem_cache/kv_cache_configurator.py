@@ -2008,6 +2008,7 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
+        use_treewy = self._use_treewy()
         req_to_token_pool = HybridReqToTokenPool(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
@@ -2038,9 +2039,41 @@ class KVCacheConfigurator:
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
-            allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            # Keep the conservative capacity reservation for eager temporaries.
+            allocate_intermediate_ssm=self.allocate_intermediate_ssm and not use_treewy,
         )
+        req_to_token_pool.treewy_enabled = use_treewy
         return req_to_token_pool
+
+    def _use_treewy(self) -> bool:
+        if not envs.SGLANG_ENABLE_TREEWY.get() or self.hybrid_gdn_config is None:
+            return False
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        config = get_exec()
+        return (
+            self.allocate_intermediate_ssm
+            and not self.is_draft_worker
+            and not self.spec_algorithm.is_none()
+            and str(self.device).split(":")[0] == "cuda"
+            and get_disagg().disaggregation_mode == "null"
+            and get_parallel().pp_size == 1
+            and not get_parallel().dcp_enabled
+            and get_schedule().disable_overlap_schedule
+            and config.graph.disable_decode_cuda_graph
+            and config.graph.disable_prefill_cuda_graph
+            and not config.mamba.enable_linear_replayssm
+            and not config.mamba.enable_linear_replayssm_spec
+            and not config.features.enable_mis
+            and not get_memory().enable_unified_memory
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            and get_spec().speculative_algorithm in ("EAGLE", "EAGLE3", "NEXTN")
+            and (get_spec().speculative_eagle_topk or 0) >= 1
+            and not self._linear_lossless_verify_enabled()
+        )
 
     def _build_default_req_pool(
         self,
