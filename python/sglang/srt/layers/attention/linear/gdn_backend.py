@@ -689,6 +689,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         _validate_gdn_linear_attn_backends(backends)
         _validate_gdn_target_verify_layout(model_runner)
         super().__init__(model_runner)
+        self._kvbuffer = None
+        if window := envs.SGLANG_KVBUFFER_WINDOW.get():
+            from sglang.srt.layers.attention.linear.kvbuffer import KVBuffer, enabled
+
+            if enabled(model_runner.server_args, window):
+                if getattr(self.state_pool, "_kvbuffer", None) is None:
+                    self.state_pool._kvbuffer = KVBuffer(window)
+                self._kvbuffer = self.state_pool._kvbuffer
+            else:
+                rank0_log(
+                    "KVBuffer needs eager static non-overlapping single-stage GDN decode. Keeping native kernels."
+                )
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
@@ -1285,6 +1297,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
 
+        if (pending := getattr(self, "_kvbuffer", None)) is not None:
+            core_attn_out = pending.decode(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                ssm_states,
+                cache_indices,
+                track=forward_batch.mamba_track_mask,
+                round_beta=getattr(self, "_round_beta_to_input_dtype", False),
+            )
+            self._track_mamba_state_decode(
+                forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+            )
+            return (core_attn_out, z) if return_z else core_attn_out
+
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
         if self.kernel_dispatcher.supports_packed_decode:
@@ -1526,6 +1554,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         query_start_loc = forward_metadata.query_start_loc
         cache_indices = forward_metadata.mamba_cache_indices
+        if (pending := getattr(self, "_kvbuffer", None)) is not None:
+            pending.finish(cache_indices)
         retrieve_next_token = forward_metadata.retrieve_next_token
         retrieve_next_sibling = forward_metadata.retrieve_next_sibling
         retrieve_parent_token = forward_metadata.retrieve_parent_token
